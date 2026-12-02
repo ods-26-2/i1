@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 from collections import OrderedDict, deque
+import time
 from typing import Any, Callable
 
 from .config import AppConfig
@@ -64,6 +65,9 @@ class DetectorPipeline:
         self.telemetry_history: deque[dict[str, Any]] = deque(maxlen=TELEMETRY_HISTORY_SIZE)
         self.telemetry_count = 0
         self.total_infer_latency_ms = 0.0
+        self.total_preprocess_ms = 0.0
+        self.total_postprocess_ms = 0.0
+        self.total_publish_ms = 0.0
         self.error_counts: dict[str, int] = {}
 
     def _log_observability(self, level: int, record: dict[str, Any]) -> None:
@@ -130,7 +134,12 @@ class DetectorPipeline:
             },
         )
 
-    def process_single_frame(self, frame: Frame) -> dict[str, Any] | None:
+    def process_single_frame(
+        self,
+        frame: Frame,
+        preprocessed_bgr: np.ndarray | None = None,
+        prepared_input: Any = None,
+    ) -> dict[str, Any] | None:
         if frame.session_id in self.ended_session_ids:
             # Quadro atrasado de sessão já encerrada: publicá-lo reabriria a sessão e repetiria (session_id, sequence)
             self._record_frame_drop(
@@ -162,16 +171,19 @@ class DetectorPipeline:
         # registra o erro na observabilidade B2 e sinaliza a perda pela lacuna implícita em sequence.
         stage = "preprocess"
         try:
-            bgr = preprocess_frame_to_bgr(frame)
+            t_pre = time.perf_counter()
+            bgr = preprocessed_bgr if preprocessed_bgr is not None else preprocess_frame_to_bgr(frame)
+            preprocess_ms = (time.perf_counter() - t_pre) * 1000.0
 
             stage = "infer"
-            raw_dets, hw_metrics = self.inference_client.run_inference(bgr)
+            raw_dets, hw_metrics = self.inference_client.run_inference(bgr, prepared_input=prepared_input)
             if hw_metrics.gpu_memory_mb > self.config.max_gpu_memory_mb:
                 logger.warning(
                     f"[B2-OBS] Consumo de VRAM ({hw_metrics.gpu_memory_mb} MB) excedeu orçamento ({self.config.max_gpu_memory_mb} MB)"
                 )
 
             stage = "postprocess"
+            t_post = time.perf_counter()
             filtered = filter_by_confidence(raw_dets, self.config.conf_threshold)
             nms_dets = apply_nms(filtered, self.config.nms_iou_threshold)
             final_dets = finalize_detections(
@@ -181,8 +193,10 @@ class DetectorPipeline:
                 image_height=frame.image_height,
                 enabled_classes=self.config.enabled_classes,
             )
+            postprocess_ms = (time.perf_counter() - t_post) * 1000.0
 
             stage = "publish"
+            t_pub = time.perf_counter()
             envelope = build_envelope(
                 frame=frame,
                 sequence=current_seq,
@@ -192,6 +206,7 @@ class DetectorPipeline:
                 message_id=self.message_id_factory(),
             )
             published_dict = self.publisher.publish(envelope)
+            publish_ms = (time.perf_counter() - t_pub) * 1000.0
         except Exception as err:
             self._record_frame_drop(frame, current_seq, stage, err)
             return None
@@ -208,6 +223,9 @@ class DetectorPipeline:
         )
         self.telemetry_count += 1
         self.total_infer_latency_ms += hw_metrics.latency_ms
+        self.total_preprocess_ms += preprocess_ms
+        self.total_postprocess_ms += postprocess_ms
+        self.total_publish_ms += publish_ms
         return published_dict
 
     def run(self) -> None:

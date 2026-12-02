@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import signal
 import sys
+import time
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -217,6 +218,22 @@ def main() -> None:
         help="Se não achar vídeo da equipe em --videos-dir, usa fixtures locais do artefato quando existirem",
     )
     parser.add_argument(
+        "--no-prefetch",
+        action="store_true",
+        help="Desativa o prefetch paralelo CPU||GPU (executa decodificação, letterbox e GPU em série)",
+    )
+    parser.add_argument(
+        "--prefetch-buffer",
+        type=int,
+        default=_env_int("I1_PREFETCH_BUFFER", 2),
+        help="Quantidade máxima de quadros pré-processados em buffer na thread de prefetch (padrão: 2)",
+    )
+    parser.add_argument(
+        "--realtime-sync",
+        action="store_true",
+        help="Pula quadros intermediários de MP4 se a inferência ficar atrás do FPS nominal do vídeo",
+    )
+    parser.add_argument(
         "--send-command",
         type=str,
         default=None,
@@ -224,9 +241,11 @@ def main() -> None:
     )
 
     args = parser.parse_args()
+    logging.Formatter.converter = time.gmtime
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        stream=sys.stdout if args.mode == "kafka" else sys.stderr,
+        format="%(asctime)sZ %(levelname)s %(name)s %(message)s",
     )
 
     if args.send_command:
@@ -269,6 +288,9 @@ def main() -> None:
         default_max_frames=args.max_frames_per_job if args.max_frames_per_job > 0 else None,
         default_source=args.default_source,
         allow_fixtures_fallback=args.allow_fixtures_fallback,
+        enable_prefetch=not args.no_prefetch,
+        prefetch_buffer_size=args.prefetch_buffer,
+        default_realtime_sync=args.realtime_sync,
     )
 
     def _handle_signal(signum: int, _frame: Any) -> None:
