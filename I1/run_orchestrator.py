@@ -30,6 +30,7 @@ from detector.orchestrator import (
     DEFAULT_TTL_SECONDS,
     DEFAULT_VIDEOS_DIR,
     FifoInferenceOrchestrator,
+    ensure_kafka_topics,
     parse_control_command,
 )
 from detector.publishing import ConfluentKafkaPublisher, ValidatedStdoutPublisher
@@ -70,7 +71,7 @@ class KafkaCommandSource:
                 break
             err = msg.error()
             if err is not None:
-                if err.name() != "_PARTITION_EOF":
+                if err.name() not in {"_PARTITION_EOF", "UNKNOWN_TOPIC_OR_PART"}:
                     logger.warning("[I1-ORCH] Erro no consumidor Kafka: %s", err)
                 continue
             raw_val = msg.value()
@@ -235,6 +236,11 @@ def main() -> None:
             print(f"[I1-ORCH] Erro ao enviar comando: {err}", file=sys.stderr)
             sys.exit(2)
         return
+
+    topics_to_ensure = [args.command_topic]
+    if args.mode == "kafka":
+        topics_to_ensure.append(args.detections_topic)
+    ensure_kafka_topics(args.broker, topics_to_ensure)
 
     command_source = KafkaCommandSource(
         bootstrap_servers=args.broker,

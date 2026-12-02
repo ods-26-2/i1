@@ -176,3 +176,80 @@ services:
       - ${I1_VIDEOS_DIR:-/home/sys2/SIS-2/videos}:/home/sys2/SIS-2/videos:ro
       - /tmp:/tmp
     command: ["python3", "I1/run_orchestrator.py"]
+
+  # ============================================================================
+  # 8. DEMONSTRAÇÃO LOCAL COMPLETA NO PC (Kafka Local + Orquestrador CPU + Scripts de Barramento)
+  # Ideal para testar e apresentar no notebook/PC sem depender do broker da nuvem ou da Jetson.
+  # ============================================================================
+  kafka-local:
+    image: apache/kafka:3.8.0
+    profiles: ["demo-local"]
+    network_mode: host
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://localhost:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9094
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+
+  i1-orchestrator-local:
+    build: .
+    profiles: ["demo-local"]
+    network_mode: host
+    environment:
+      - ODS_KAFKA_BROKER=${ODS_KAFKA_BROKER:-localhost:9092}
+      - I1_BACKEND=${I1_BACKEND:-ultralytics}
+      - I1_MODE=${I1_MODE:-kafka}
+      - I1_COMMAND_TOPIC=${I1_COMMAND_TOPIC:-ods.i1.command}
+      - I1_VIDEOS_DIR=${I1_VIDEOS_DIR:-/videos}
+      - I1_MAX_FRAMES=${I1_MAX_FRAMES:-5}
+      - I1_DEFAULT_TTL=${I1_DEFAULT_TTL:-60.0}
+    volumes:
+      - ./I1:/app/I1:ro
+      - ./schemas:/app/schemas:ro
+      - ${I1_ARTIFACTS_DIR:-./I1/artifacts}:/app/I1/artifacts:ro
+      - ${I1_VIDEOS_DIR:-/tmp}:/videos:ro
+      - /tmp:/tmp
+    command: [
+      "python3", "I1/run_orchestrator.py",
+      "--allow-fixtures-fallback"
+    ]
+
+  i1-bus-listener:
+    build: .
+    profiles: ["demo-local"]
+    network_mode: host
+    environment:
+      - ODS_KAFKA_BROKER=${ODS_KAFKA_BROKER:-localhost:9092}
+    volumes:
+      - ./I1:/app/I1:ro
+      - ./schemas:/app/schemas:ro
+    command: [
+      "python3", "I1/demo_kafka_bus.py",
+      "--role", "listen",
+      "--include-commands"
+    ]
+
+  i1-bus-sender:
+    build: .
+    profiles: ["demo-local"]
+    network_mode: host
+    environment:
+      - ODS_KAFKA_BROKER=${ODS_KAFKA_BROKER:-localhost:9092}
+    volumes:
+      - ./I1:/app/I1:ro
+      - ./schemas:/app/schemas:ro
+    command: [
+      "python3", "I1/demo_kafka_bus.py",
+      "--role", "${I1_DEMO_ROLE:-demo-fifo}",
+      "--squad", "${I1_SQUAD:-VER5}",
+      "--action", "${I1_ACTION:-START}",
+      "--max-frames", "${I1_MAX_FRAMES:-5}"
+    ]

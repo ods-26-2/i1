@@ -231,6 +231,37 @@ class TestOrchestratorRoutingAndCommands(unittest.TestCase):
             self.assertIsInstance(shm_src, P4GStreamerShmSource)
             self.assertEqual(shm_src.shm_socket_path, "/tmp/p4_file_shm")
 
+            fallback_src = resolve_squad_video_source(
+                resolve_app_profile("INV1"),
+                videos_dir=videos_dir / "inexistente",
+                allow_fixtures_fallback=True,
+            )
+            self.assertIsInstance(fallback_src, OpenCVFrameSource)
+            self.assertEqual(fallback_src.source_id, "INV1")
+            self.assertTrue(Path(str(fallback_src.uri)).is_dir())
+
+    def test_demo_kafka_bus_command_builder_and_formatter(self) -> None:
+        from demo_kafka_bus import build_command_payload, format_detection_summary
+
+        payload = build_command_payload(squad="INV1", action="START", max_frames=5, force=True)
+        self.assertEqual(payload, {"action": "START", "squad": "INV1", "max_frames": 5, "force": True})
+
+        summary = format_detection_summary(
+            {
+                "source_id": "VER5",
+                "artifact_version": "app-plates-1.0.0",
+                "sequence": 0,
+                "payload": {
+                    "frame_index": 0,
+                    "detections": [
+                        {"class": "placa_1L_BR", "confidence": 0.91, "bbox": [10, 20, 100, 60]}
+                    ],
+                },
+            }
+        )
+        self.assertIn("VER5", summary)
+        self.assertIn("placa_1L_BR(0.91)@[10, 20, 100, 60]", summary)
+
 
 class TestFifoOrchestratorScheduling(unittest.TestCase):
     def test_fifo_queue_deduplicates_and_runs_sequentially_releasing_before_next_load(self) -> None:

@@ -9,6 +9,37 @@
 
 ## 1. No Computador (Sem GPU / Sem Jetson)
 
+### Demonstração Completa no PC (Kafka Local + Orquestrador + Inferência Real)
+Permite simular 100% do fluxo da nuvem no seu computador: um broker Kafka local em `localhost:9092`, o Orquestrador FIFO escutando `ods.i1.command`, rodando a inferência ONNX real na CPU e publicando em `ods.i1.detections`.
+
+Abra **3 ou 4 terminais** na pasta `i1/`:
+
+1. **Terminal 1 — Subir o Kafka local:**
+   ```bash
+   docker compose --profile demo-local up kafka-local
+   ```
+2. **Terminal 2 — Subir o Orquestrador I1 (escuta comandos e infere na CPU):**
+   ```bash
+   docker compose --profile demo-local run --build --rm i1-orchestrator-local
+   ```
+   *(Se tiver vídeos `.mp4` com os nomes das equipes como `VER5.mp4` ou `INV1.mp4`, coloque em `/tmp` ou passe `I1_VIDEOS_DIR=/caminho/videos`; caso contrário ele usa automaticamente as imagens de `fixtures` locais.)*
+3. **Terminal 3 — Escutar o barramento de saída (`ods.i1.detections` + comandos):**
+   ```bash
+   docker compose --profile demo-local run --rm i1-bus-listener
+   ```
+4. **Terminal 4 — Enviar requisições de teste no barramento (`ods.i1.command`):**
+   ```bash
+   # Demonstração automática da fila FIFO (enfileira VER5 -> INV1 -> VER3 de uma vez)
+   docker compose --profile demo-local run --rm i1-bus-sender
+
+   # Ou enviar um comando individual para qualquer equipe (ex: VER5, INV1, VER3, VER1, VER6)
+   I1_DEMO_ROLE=send I1_SQUAD=VER5 I1_MAX_FRAMES=5 \
+     docker compose --profile demo-local run --rm i1-bus-sender
+
+   # Se quiser testar os mesmos scripts contra o broker da Jetson/nuvem, basta exportar ODS_KAFKA_BROKER:
+   ODS_KAFKA_BROKER=172.18.4.56:9093 docker compose --profile demo-local run --rm i1-bus-listener
+   ```
+
 ### Testes automatizados (CI de B4 e validação local)
 ```bash
 docker compose run --build --rm i1-ci-tests

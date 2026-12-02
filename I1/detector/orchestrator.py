@@ -312,20 +312,24 @@ def resolve_squad_video_source(
             max_frames=max_frames,
         )
 
-    fixtures_dir = profile.artifact_dir(artifacts_root) / "fixtures"
-    if allow_fixtures_fallback and fixtures_dir.is_dir():
-        logger.warning(
-            "[I1-ORCH] Vídeo de '%s' não encontrado em %s; usando fixtures locais (%s).",
-            profile.squad,
-            videos_dir,
-            fixtures_dir,
-        )
-        return OpenCVFrameSource(
-            uri=str(fixtures_dir),
-            source_id=effective_source_id,
-            session_id=effective_session_id,
-            max_frames=max_frames,
-        )
+    if allow_fixtures_fallback:
+        for fallback_dir in (
+            profile.artifact_dir(artifacts_root) / "fixtures",
+            artifacts_root / "app-plates" / "1.0.0" / "fixtures",
+        ):
+            if fallback_dir.is_dir():
+                logger.warning(
+                    "[I1-ORCH] Vídeo de '%s' não encontrado em %s; usando fixtures locais (%s).",
+                    profile.squad,
+                    videos_dir,
+                    fallback_dir,
+                )
+                return OpenCVFrameSource(
+                    uri=str(fallback_dir),
+                    source_id=effective_source_id,
+                    session_id=effective_session_id,
+                    max_frames=max_frames,
+                )
 
     raise FileNotFoundError(
         f"Nenhum vídeo encontrado para '{profile.squad}' ({profile.app_id}) em '{videos_dir}'."
@@ -683,3 +687,34 @@ class FifoInferenceOrchestrator:
                 break
             self.step(wait_when_idle=True)
         return list(self.completed_jobs)
+
+
+def ensure_kafka_topics(
+    bootstrap_servers: str,
+    topics: list[str],
+    timeout_s: float = 5.0,
+) -> None:
+    """Garante a existência dos tópicos Kafka antes da assinatura (evita UNKNOWN_TOPIC_OR_PART)."""
+    unique_topics = [t for t in dict.fromkeys(topics) if t]
+    if not unique_topics:
+        return
+
+    from confluent_kafka import KafkaError, KafkaException
+    from confluent_kafka.admin import AdminClient, NewTopic
+
+    admin = AdminClient({"bootstrap.servers": bootstrap_servers})
+    futures = admin.create_topics(
+        [NewTopic(topic, num_partitions=1, replication_factor=1) for topic in unique_topics],
+        operation_timeout=timeout_s,
+    )
+    for topic, future in futures.items():
+        try:
+            future.result(timeout=timeout_s)
+            logger.info("[I1-ORCH] Tópico Kafka criado: '%s'.", topic)
+        except KafkaException as err:
+            kafka_err = err.args[0] if err.args else None
+            if hasattr(kafka_err, "code") and kafka_err.code() == KafkaError.TOPIC_ALREADY_EXISTS:
+                continue
+            logger.warning("[I1-ORCH] Não foi possível pré-criar o tópico '%s': %s", topic, err)
+        except Exception as err:
+            logger.warning("[I1-ORCH] Aviso ao verificar tópico '%s': %s", topic, err)
