@@ -142,7 +142,7 @@ class TestOrchestratorRoutingAndCommands(unittest.TestCase):
             ("INV1", "A4", "app-sports-1.2.0", None),
             ("inv-1", "A4", "app-sports-1.2.0", None),
             ("A4", "A4", "app-sports-1.2.0", None),
-            ("VER1", "A1", "app-industry-1.0.0", None),
+            ("VER1", "A1", "app-industry-1.1.0", None),
             ("VER3", "A5", "app-epi-1.0.0", None),
             ("VER5", "A8", "app-plates-1.0.0", None),
             ("VER6", "A3", "app-epi-1.0.0", ("pessoa",)),
@@ -271,6 +271,76 @@ class TestOrchestratorRoutingAndCommands(unittest.TestCase):
         self.assertIn("VER5", summary)
         self.assertIn("placa_1L_BR(0.91)@[10, 20, 100, 60]", summary)
 
+    def test_compute_benchmark_metrics_and_report(self) -> None:
+        from demo_kafka_bus import compute_benchmark_metrics, format_benchmark_report
+
+        messages = [
+            {
+                "source_id": "INV1",
+                "artifact_version": "app-sports-1.2.0-fp16",
+                "sequence": 0,
+                "captured_at": "2026-12-03T18:00:00.000Z",
+                "published_at": "2026-12-03T18:00:00.100Z",
+                "payload": {"frame_index": 0, "detections": []},
+            },
+            {
+                "source_id": "INV1",
+                "artifact_version": "app-sports-1.2.0-fp16",
+                "sequence": 1,
+                "captured_at": "2026-12-03T18:00:00.120Z",
+                "published_at": "2026-12-03T18:00:00.140Z",
+                "payload": {"frame_index": 1, "detections": [{"class": "bola", "confidence": 0.8}]},
+            },
+            {
+                "source_id": "INV1",
+                "artifact_version": "app-sports-1.2.0-fp16",
+                "sequence": 3,
+                "captured_at": "2026-12-03T18:00:00.160Z",
+                "published_at": "2026-12-03T18:00:00.190Z",
+                "payload": {
+                    "frame_index": 3,
+                    "detections": [
+                        {"class": "bola", "confidence": 0.9},
+                        {"class": "pessoa", "confidence": 0.85},
+                    ],
+                },
+            },
+            {
+                "source_id": "INV1",
+                "artifact_version": "app-sports-1.2.0-fp16",
+                "sequence": 4,
+                "captured_at": "2026-12-03T18:00:00.200Z",
+                "published_at": "2026-12-03T18:00:00.240Z",
+                "payload": {"frame_index": 4, "detections": []},
+            },
+        ]
+        recv_times = [10.0, 10.04, 10.09, 10.14]
+        metrics = compute_benchmark_metrics(messages, recv_times)
+
+        self.assertEqual(metrics["frames_received"], 4)
+        self.assertEqual(metrics["artifact_version"], "app-sports-1.2.0-fp16")
+        self.assertEqual(metrics["sequence_gaps"], 1)
+        self.assertEqual(metrics["frames_with_detections"], 2)
+        self.assertEqual(metrics["total_detections"], 3)
+        self.assertAlmostEqual(metrics["latency_avg_ms"], 47.5, places=2)
+        self.assertAlmostEqual(metrics["latency_p50_ms"], 40.0, places=2)
+        self.assertAlmostEqual(metrics["latency_p95_ms"], 100.0, places=2)
+        self.assertAlmostEqual(metrics["latency_max_ms"], 100.0, places=2)
+        self.assertAlmostEqual(metrics["published_fps"], 3.0 / 0.14, places=2)
+        self.assertAlmostEqual(metrics["steady_fps"], 20.0, places=2)
+        self.assertAlmostEqual(metrics["consumer_fps"], 3.0 / 0.14, places=2)
+
+        report = format_benchmark_report("INV1", metrics)
+        self.assertIn("RESULTADO BENCHMARK I1 (INV1)", report)
+        self.assertIn("app-sports-1.2.0-fp16", report)
+        self.assertIn("20.00 FPS", report)
+        self.assertIn("lacunas de seq: 1", report)
+
+        empty_metrics = compute_benchmark_metrics([], [])
+        self.assertEqual(empty_metrics["frames_received"], 0)
+        self.assertIsNone(empty_metrics["published_fps"])
+        self.assertIn("n/d", format_benchmark_report("INV1", empty_metrics))
+
 
 class TestFifoOrchestratorScheduling(unittest.TestCase):
     def test_fifo_queue_deduplicates_and_runs_sequentially_releasing_before_next_load(self) -> None:
@@ -321,7 +391,7 @@ class TestFifoOrchestratorScheduling(unittest.TestCase):
             [
                 ("INV1", "app-sports-1.2.0", 3),
                 ("VER5", "app-plates-1.0.0", 3),
-                ("VER1", "app-industry-1.0.0", 3),
+                ("VER1", "app-industry-1.1.0", 3),
             ],
         )
         self.assertEqual(
@@ -331,8 +401,8 @@ class TestFifoOrchestratorScheduling(unittest.TestCase):
                 ("release", "app-sports-1.2.0"),
                 ("load", "app-plates-1.0.0"),
                 ("release", "app-plates-1.0.0"),
-                ("load", "app-industry-1.0.0"),
-                ("release", "app-industry-1.0.0"),
+                ("load", "app-industry-1.1.0"),
+                ("release", "app-industry-1.1.0"),
             ],
         )
         self.assertEqual(pub.flush_calls, 3)

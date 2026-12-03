@@ -96,7 +96,7 @@ APP_PROFILES: tuple[AppProfile, ...] = (
         squad="VER1",
         app_id="A1",
         artifact_id="app-industry",
-        artifact_version="1.0.0",
+        artifact_version="1.1.0",
         aliases=("ver1", "ver-1", "a1", "app-industry", "industria", "industry"),
         video_candidates=("VER1", "VER-1", "ver1", "ver-1", "A1", "industria", "industry"),
     ),
