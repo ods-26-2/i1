@@ -6,6 +6,7 @@ garantia de release() antes do próximo load(), HEARTBEAT/TTL, STOP e preempçã
 
 from __future__ import annotations
 
+from datetime import datetime
 import importlib.util
 import json
 from pathlib import Path
@@ -674,6 +675,27 @@ class TestOptimizationAndPrefetch(unittest.TestCase):
             self.assertEqual(sync_indices[0], 0)
             self.assertLess(len(sync_indices), 12)
             self.assertTrue(any(b - a > 1 for a, b in zip(sync_indices, sync_indices[1:])))
+
+    def test_opencv_source_realtime_sync_paces_when_ahead_and_advances_captured_at(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = Path(tmp) / "pace_24fps.mp4"
+            writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), 24.0, (64, 48))
+            self.assertTrue(writer.isOpened())
+            for _ in range(12):
+                writer.write(np.zeros((48, 64, 3), dtype=np.uint8))
+            writer.release()
+
+            t0 = time.monotonic()
+            frames = list(OpenCVFrameSource(uri=str(video_path), realtime_sync=True).frames())
+            elapsed = time.monotonic() - t0
+
+            self.assertEqual([f.frame_index for f in frames], list(range(12)))
+            self.assertGreaterEqual(elapsed, 10.0 / 24.0)
+
+            first_cap = datetime.fromisoformat(frames[0].captured_at.replace("Z", "+00:00"))
+            last_cap = datetime.fromisoformat(frames[-1].captured_at.replace("Z", "+00:00"))
+            cap_span_s = (last_cap - first_cap).total_seconds()
+            self.assertGreaterEqual(cap_span_s, 10.0 / 24.0)
 
 
 @unittest.skipUnless(HAS_JSONSCHEMA, "requer jsonschema instalado para validar envelope EV-SINAL")

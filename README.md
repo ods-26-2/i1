@@ -17,7 +17,7 @@ Instruções completas de execução (como o `I1` é invocado em produção por 
 ├── I1/
 │   ├── artifacts/
 │   │   ├── app-epi/1.0.0/           # Pacote MODEL B5 para EPI
-│   │   ├── app-industry/1.0.0/      # Pacote MODEL B5 para Indústria
+│   │   ├── app-industry/1.1.0/      # Pacote MODEL B5 para Indústria (substitui 1.0.0)
 │   │   ├── app-plates/1.0.0/        # Pacote MODEL B5 para Placas + fixtures
 │   │   └── app-sports/1.2.0/        # Pacote MODEL B5 para Esporte
 │   ├── detector/

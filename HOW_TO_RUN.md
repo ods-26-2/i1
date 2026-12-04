@@ -152,22 +152,28 @@ Envie um JSON informando a ação e a equipe (`squad`), aplicação (`app_id`) o
   - `START`: entra na **fila FIFO** (ou inicia na hora se a GPU estiver livre; se a equipe já estiver rodando, renova o tempo dela).
   - `HEARTBEAT`: renova o tempo ativo (`ttl_seconds`, padrão `60s`) sem recarregar o modelo.
   - `STOP`: encerra a execução da equipe (ou remove da fila) e libera a GPU imediatamente para o próximo.
-- **Campos opcionais:** `"ttl_seconds": 60`, `"max_frames": 300`, `"source_id": "cam_esporte"`, `"source": "video"`, `"force": true` (interrompe a equipe atual e assume a GPU na próxima iteração).
+- **Campos opcionais:** `"ttl_seconds": 60`, `"max_frames": 300`, `"source_id": "cam_esporte"`, `"source": "video"`, `"realtime_sync": true` (cadencia a leitura de `.mp4` no FPS real do vídeo — aguarda quando adiantado e descarta quadros quando atrasado), `"force": true` (interrompe a equipe atual e assume a GPU na próxima iteração).
 
 ### Mapeamento automático de equipes, modelos e vídeos
 | Equipe (`squad`) | Aplicação (`app_id`) | Artefato (`engine_ref`) | Vídeo em `/home/sys2/SIS-2/videos/` |
 | :--- | :--- | :--- | :--- |
 | `INV1` | `A4` (Esporte) | `app-sports-1.2.0` | `INV1.mp4` (ou pasta `INV1/`) |
-| `VER1` | `A1` (Indústria) | `app-industry-1.0.0` | `VER1.mp4` |
+| `VER1` | `A1` (Indústria) | `app-industry-1.1.0` | `VER1.mp4` |
 | `VER3` | `A5` (EPI) | `app-epi-1.0.0` | `VER3.mp4` |
 | `VER5` | `A8` (Placas) | `app-plates-1.0.0` | `VER5.mp4` |
 | `VER6` | `A3` (Monitoramento) | `app-epi-1.0.0` *(classe `pessoa`)* | `VER6.mp4` |
 
 > **Como cada aplicação filtra sua saída em `ods.i1.detections`:** verifique `source_id` (padrão igual ao nome da equipe, ex.: `"INV1"`) ou `artifact_version` (ex.: `"app-sports-1.2.0-fp16"`).
 
-### Testar enviando um comando pelo terminal
+### Testar enviando um comando ou medindo FPS/latência pelo terminal
 ```bash
+# Enviar START avulso
 python3 I1/run_orchestrator.py --broker 34.66.235.91:9093 --send-command '{"action": "START", "squad": "INV1"}'
+
+# Medir FPS real de saída e latência E2E (via Docker local contra o Kafka da nuvem)
+ODS_KAFKA_BROKER=34.66.235.91:9093 \
+  docker compose --profile demo-local run --rm i1-bus-sender \
+  python3 I1/demo_kafka_bus.py --role benchmark --squad INV1 --max-frames 150 --timeout 45
 ```
 
 ---
@@ -180,7 +186,7 @@ O código do `I1` não muda entre aplicações. Basta apontar `--metadata` (e `-
 | :--- | :--- | :--- | :--- |
 | Estacionamento / Placas (`A8`) | `app-plates/1.0.0` | `placa_1L_BR`, `placa_1L_ME`, `placa_2L_BR`, `placa_2L_ME` | `640×640` |
 | EPI / Segurança (`A5`) | `app-epi/1.0.0` | `pessoa`, `capacete`, `colete` | `640×640` |
-| Indústria / Peças (`A1`) | `app-industry/1.0.0` | `peca` | `640×640` |
+| Indústria / Peças (`A1`) | `app-industry/1.1.0` | `peca` | `640×640` |
 | Esporte / Bola (`A4`) | `app-sports/1.2.0` | `ball` | `1280×1280` |
 
 **Exemplo rodando `app-epi` na Jetson (Docker GPU):**

@@ -269,11 +269,17 @@ class OpenCVFrameSource:
                 if self.max_frames is not None and emitted >= self.max_frames:
                     break
                 if self.realtime_sync and emitted > 0:
-                    target_idx = int((time.monotonic() - start_monotonic) * fps)
-                    while frame_idx < target_idx:
-                        if not cap.grab():
-                            return
-                        frame_idx += 1
+                    now = time.monotonic()
+                    target_idx = int((now - start_monotonic) * fps)
+                    if frame_idx < target_idx:
+                        while frame_idx < target_idx:
+                            if not cap.grab():
+                                return
+                            frame_idx += 1
+                    else:
+                        wait_s = start_monotonic + (frame_idx / fps) - now
+                        if wait_s > 0.0:
+                            time.sleep(wait_s)
                 ok, bgr = cap.read()
                 if not ok:
                     break
