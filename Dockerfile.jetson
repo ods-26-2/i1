@@ -10,7 +10,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH} \
     PYTHONPATH=/usr/lib/python3/dist-packages:/usr/lib/python3.10/dist-packages:/app:/app/I1 \
     P2_BACKEND=trt \
-    P2_ENGINE_DIR=/opt/ods/engines
+    P2_ENGINE_DIR=/opt/ods/engines \
+    PYTHONUNBUFFERED=1
 
 WORKDIR /app
 

@@ -6,13 +6,16 @@ garantia de release() antes do próximo load(), HEARTBEAT/TTL, STOP e preempçã
 
 from __future__ import annotations
 
+from datetime import datetime
 import importlib.util
 import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
-from typing import Any
+from unittest import mock
+from typing import Any, Iterator
 
 import cv2
 import numpy as np
@@ -22,12 +25,19 @@ if str(I1_ROOT) not in sys.path:
     sys.path.insert(0, str(I1_ROOT))
 
 from detector.config import AppConfig
-from detector.contracts import EngineInfo, InferenceMetrics, RawDetection
+from detector.contracts import EngineInfo, Frame, InferenceMetrics, P2ExecutionError, RawDetection
+from detector.inference import (
+    NativeP2Backend,
+    P2InferenceClient,
+    _decode_yolo_raw_output,
+    _letterbox_bgr,
+)
 from detector.ingestion import OpenCVFrameSource, P4GStreamerShmSource
 from detector.orchestrator import (
     ARTIFACTS_ROOT,
     ControlCommand,
     FifoInferenceOrchestrator,
+    PrefetchedFrameIterator,
     QueuedJob,
     build_app_config_for_profile,
     parse_control_command,
@@ -133,7 +143,7 @@ class TestOrchestratorRoutingAndCommands(unittest.TestCase):
             ("INV1", "A4", "app-sports-1.2.0", None),
             ("inv-1", "A4", "app-sports-1.2.0", None),
             ("A4", "A4", "app-sports-1.2.0", None),
-            ("VER1", "A1", "app-industry-1.0.0", None),
+            ("VER1", "A1", "app-industry-1.1.0", None),
             ("VER3", "A5", "app-epi-1.0.0", None),
             ("VER5", "A8", "app-plates-1.0.0", None),
             ("VER6", "A3", "app-epi-1.0.0", ("pessoa",)),
@@ -262,6 +272,76 @@ class TestOrchestratorRoutingAndCommands(unittest.TestCase):
         self.assertIn("VER5", summary)
         self.assertIn("placa_1L_BR(0.91)@[10, 20, 100, 60]", summary)
 
+    def test_compute_benchmark_metrics_and_report(self) -> None:
+        from demo_kafka_bus import compute_benchmark_metrics, format_benchmark_report
+
+        messages = [
+            {
+                "source_id": "INV1",
+                "artifact_version": "app-sports-1.2.0-fp16",
+                "sequence": 0,
+                "captured_at": "2026-12-03T18:00:00.000Z",
+                "published_at": "2026-12-03T18:00:00.100Z",
+                "payload": {"frame_index": 0, "detections": []},
+            },
+            {
+                "source_id": "INV1",
+                "artifact_version": "app-sports-1.2.0-fp16",
+                "sequence": 1,
+                "captured_at": "2026-12-03T18:00:00.120Z",
+                "published_at": "2026-12-03T18:00:00.140Z",
+                "payload": {"frame_index": 1, "detections": [{"class": "bola", "confidence": 0.8}]},
+            },
+            {
+                "source_id": "INV1",
+                "artifact_version": "app-sports-1.2.0-fp16",
+                "sequence": 3,
+                "captured_at": "2026-12-03T18:00:00.160Z",
+                "published_at": "2026-12-03T18:00:00.190Z",
+                "payload": {
+                    "frame_index": 3,
+                    "detections": [
+                        {"class": "bola", "confidence": 0.9},
+                        {"class": "pessoa", "confidence": 0.85},
+                    ],
+                },
+            },
+            {
+                "source_id": "INV1",
+                "artifact_version": "app-sports-1.2.0-fp16",
+                "sequence": 4,
+                "captured_at": "2026-12-03T18:00:00.200Z",
+                "published_at": "2026-12-03T18:00:00.240Z",
+                "payload": {"frame_index": 4, "detections": []},
+            },
+        ]
+        recv_times = [10.0, 10.04, 10.09, 10.14]
+        metrics = compute_benchmark_metrics(messages, recv_times)
+
+        self.assertEqual(metrics["frames_received"], 4)
+        self.assertEqual(metrics["artifact_version"], "app-sports-1.2.0-fp16")
+        self.assertEqual(metrics["sequence_gaps"], 1)
+        self.assertEqual(metrics["frames_with_detections"], 2)
+        self.assertEqual(metrics["total_detections"], 3)
+        self.assertAlmostEqual(metrics["latency_avg_ms"], 47.5, places=2)
+        self.assertAlmostEqual(metrics["latency_p50_ms"], 40.0, places=2)
+        self.assertAlmostEqual(metrics["latency_p95_ms"], 100.0, places=2)
+        self.assertAlmostEqual(metrics["latency_max_ms"], 100.0, places=2)
+        self.assertAlmostEqual(metrics["published_fps"], 3.0 / 0.14, places=2)
+        self.assertAlmostEqual(metrics["steady_fps"], 20.0, places=2)
+        self.assertAlmostEqual(metrics["consumer_fps"], 3.0 / 0.14, places=2)
+
+        report = format_benchmark_report("INV1", metrics)
+        self.assertIn("RESULTADO BENCHMARK I1 (INV1)", report)
+        self.assertIn("app-sports-1.2.0-fp16", report)
+        self.assertIn("20.00 FPS", report)
+        self.assertIn("lacunas de seq: 1", report)
+
+        empty_metrics = compute_benchmark_metrics([], [])
+        self.assertEqual(empty_metrics["frames_received"], 0)
+        self.assertIsNone(empty_metrics["published_fps"])
+        self.assertIn("n/d", format_benchmark_report("INV1", empty_metrics))
+
 
 class TestFifoOrchestratorScheduling(unittest.TestCase):
     def test_fifo_queue_deduplicates_and_runs_sequentially_releasing_before_next_load(self) -> None:
@@ -312,7 +392,7 @@ class TestFifoOrchestratorScheduling(unittest.TestCase):
             [
                 ("INV1", "app-sports-1.2.0", 3),
                 ("VER5", "app-plates-1.0.0", 3),
-                ("VER1", "app-industry-1.0.0", 3),
+                ("VER1", "app-industry-1.1.0", 3),
             ],
         )
         self.assertEqual(
@@ -322,8 +402,8 @@ class TestFifoOrchestratorScheduling(unittest.TestCase):
                 ("release", "app-sports-1.2.0"),
                 ("load", "app-plates-1.0.0"),
                 ("release", "app-plates-1.0.0"),
-                ("load", "app-industry-1.0.0"),
-                ("release", "app-industry-1.0.0"),
+                ("load", "app-industry-1.1.0"),
+                ("release", "app-industry-1.1.0"),
             ],
         )
         self.assertEqual(pub.flush_calls, 3)
@@ -391,6 +471,231 @@ class TestFifoOrchestratorScheduling(unittest.TestCase):
                 ("VER1", "source_completed", 1),
             ],
         )
+
+
+def _reference_letterbox_bgr(image_bgr: np.ndarray, size: int) -> np.ndarray:
+    h, w = image_bgr.shape[:2]
+    scale = min(size / h, size / w)
+    nw, nh = round(w * scale), round(h * scale)
+    resized = cv2.resize(image_bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    pad_x, pad_y = (size - nw) / 2.0, (size - nh) / 2.0
+    top, left = round(pad_y - 0.1), round(pad_x - 0.1)
+    canvas = np.full((size, size, 3), 114, dtype=np.uint8)
+    canvas[top : top + nh, left : left + nw] = resized.astype(np.uint8)
+    return np.ascontiguousarray(canvas[:, :, ::-1].transpose(2, 0, 1)[np.newaxis], dtype=np.float32) / np.float32(255.0)
+
+
+class TestOptimizationAndPrefetch(unittest.TestCase):
+    def test_letterbox_blob_matches_reference_for_640_and_1280(self) -> None:
+        rng = np.random.default_rng(42)
+        img = rng.integers(0, 256, size=(720, 1280, 3), dtype=np.uint8)
+        for size in (640, 1280):
+            with self.subTest(size=size):
+                boxed = _letterbox_bgr(img, size=size)
+                ref = _reference_letterbox_bgr(img, size=size)
+                self.assertEqual(boxed.tensor.shape, (1, 3, size, size))
+                self.assertEqual(boxed.tensor.dtype, np.float32)
+                self.assertTrue(boxed.tensor.flags["C_CONTIGUOUS"])
+                np.testing.assert_allclose(boxed.tensor, ref, atol=1e-6)
+
+    def test_decode_yolo_single_and_multi_class_and_prepare_infer_split(self) -> None:
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        boxed = _letterbox_bgr(img, size=1280)
+
+        out_single = np.zeros((1, 5, 33600), dtype=np.float32)
+        out_single[0, 0, 100] = 640.0
+        out_single[0, 1, 100] = 640.0
+        out_single[0, 2, 100] = 40.0
+        out_single[0, 3, 100] = 40.0
+        out_single[0, 4, 100] = 0.88
+        dets_single = _decode_yolo_raw_output(out_single, boxed, (720, 1280), expected_num_classes=1)
+        self.assertEqual(len(dets_single), 1)
+        self.assertEqual(dets_single[0].class_id, 0)
+        self.assertAlmostEqual(dets_single[0].confidence, 0.88, places=4)
+
+        out_multi = np.zeros((1, 8, 8400), dtype=np.float32)
+        out_multi[0, 0, 5] = 320.0
+        out_multi[0, 1, 5] = 320.0
+        out_multi[0, 2, 5] = 100.0
+        out_multi[0, 3, 5] = 50.0
+        out_multi[0, 6, 5] = 0.91
+        dets_multi = _decode_yolo_raw_output(
+            out_multi, _letterbox_bgr(img, size=640), (720, 1280), expected_num_classes=4
+        )
+        self.assertEqual(len(dets_multi), 1)
+        self.assertEqual(dets_multi[0].class_id, 2)
+
+        bad_scores = out_single.copy()
+        bad_scores[0, 4, 0] = 1.2
+        with self.assertRaises(P2ExecutionError):
+            _decode_yolo_raw_output(bad_scores, boxed, (720, 1280), expected_num_classes=1)
+
+    def test_native_p2_prepare_and_infer_prepared(self) -> None:
+        class FakeP2:
+            @staticmethod
+            def load(_ref: str, _opts: Any = None) -> int:
+                return 1
+
+            @staticmethod
+            def info(_h: int) -> dict[str, Any]:
+                return {
+                    "engine_version": "app-sports-1.2.0-fp16",
+                    "input_shape": {"images": [1, 3, 1280, 1280]},
+                    "output_shape": {"output0": [1, 5, 33600]},
+                    "precision": "FP16",
+                    "max_batch": 1,
+                }
+
+            @staticmethod
+            def infer(_h: int, inputs: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], dict[str, float]]:
+                out = np.zeros((1, 5, 33600), dtype=np.float32)
+                out[0, 0, 0] = 640.0
+                out[0, 1, 0] = 640.0
+                out[0, 2, 0] = 100.0
+                out[0, 3, 0] = 100.0
+                out[0, 4, 0] = 0.95
+                return {"output0": out}, {"latency_ms": 10.0, "gpu_memory_mb": 120.0}
+
+            @staticmethod
+            def release(_h: int) -> None:
+                pass
+
+        with mock.patch.dict(sys.modules, {"p2": FakeP2}):
+            client = P2InferenceClient(NativeP2Backend())
+            client.load_engine("app-sports-1.2.0")
+            img = np.zeros((480, 640, 3), dtype=np.uint8)
+            prepared = client.prepare_input(img)
+            dets, metrics = client.run_inference(img, prepared_input=prepared)
+            client.close()
+
+        self.assertEqual(len(dets), 1)
+        self.assertEqual(metrics.latency_ms, 10.0)
+
+    def test_prefetch_iterator_overlaps_cpu_and_gpu_preserves_order_and_closes_cleanly(self) -> None:
+        state = {"closed": False}
+
+        class SlowSource:
+            def frames(self) -> Iterator[Frame]:
+                try:
+                    for idx in range(6):
+                        time.sleep(0.025)
+                        yield Frame(
+                            image=np.zeros((16, 16, 3), dtype=np.uint8),
+                            captured_at="2026-12-02T10:00:00.000Z",
+                            source_id="INV1",
+                            session_id="9c2a1f3e-4d5b-4c6a-9e8f-0a1b2c3d4e5f",
+                            frame_index=idx,
+                            image_width=16,
+                            image_height=16,
+                            corrupted=(idx == 3),
+                        )
+                finally:
+                    state["closed"] = True
+
+        seen_indices: list[int] = []
+        corrupted_indices: list[int] = []
+        t0 = time.perf_counter()
+        with PrefetchedFrameIterator(
+            source=SlowSource(),
+            prepare_fn=lambda bgr: bgr.shape,
+            buffer_size=3,
+        ) as prefetched:
+            for item in prefetched:
+                seen_indices.append(item.frame.frame_index)
+                if item.preprocess_error is not None:
+                    corrupted_indices.append(item.frame.frame_index)
+                else:
+                    self.assertEqual(item.prepared_input, (16, 16, 3))
+                time.sleep(0.025)
+        elapsed = time.perf_counter() - t0
+
+        self.assertEqual(seen_indices, [0, 1, 2, 3, 4, 5])
+        self.assertEqual(corrupted_indices, [3])
+        self.assertTrue(state["closed"])
+        self.assertIsNotNone(prefetched._thread)
+        self.assertFalse(prefetched._thread.is_alive())
+        # Em série daria 6 * 0.05s = 0.30s; com overlap CPU||GPU fica perto de ~0.18-0.22s
+        self.assertLess(elapsed, 0.26)
+
+    def test_prefetch_iterator_abort_joins_worker_and_propagates_source_error(self) -> None:
+        state = {"closed": False}
+
+        class InfiniteSource:
+            def frames(self) -> Iterator[Frame]:
+                try:
+                    idx = 0
+                    while True:
+                        yield Frame(
+                            image=np.zeros((8, 8, 3), dtype=np.uint8),
+                            captured_at="2026-12-02T10:00:00.000Z",
+                            source_id="INV1",
+                            session_id="9c2a1f3e-4d5b-4c6a-9e8f-0a1b2c3d4e5f",
+                            frame_index=idx,
+                            image_width=8,
+                            image_height=8,
+                        )
+                        idx += 1
+                finally:
+                    state["closed"] = True
+
+        count = 0
+        with PrefetchedFrameIterator(source=InfiniteSource(), buffer_size=2) as prefetched:
+            for _ in prefetched:
+                count += 1
+                if count == 2:
+                    break
+        self.assertTrue(state["closed"])
+        self.assertFalse(prefetched._thread.is_alive())  # type: ignore[union-attr]
+
+        class BrokenSource:
+            def frames(self) -> Iterator[Frame]:
+                raise RuntimeError("falha na fonte")
+                yield  # pragma: no cover
+
+        with self.assertRaisesRegex(RuntimeError, "falha na fonte"):
+            with PrefetchedFrameIterator(source=BrokenSource(), buffer_size=2) as prefetched:
+                list(prefetched)
+
+    def test_opencv_source_realtime_sync_skips_when_behind_while_default_reads_all(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = Path(tmp) / "sync_test.mp4"
+            writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (64, 48))
+            self.assertTrue(writer.isOpened())
+            for _ in range(12):
+                writer.write(np.zeros((48, 64, 3), dtype=np.uint8))
+            writer.release()
+
+            all_indices = [f.frame_index for f in OpenCVFrameSource(uri=str(video_path)).frames()]
+            self.assertEqual(all_indices, list(range(12)))
+
+            sync_indices: list[int] = []
+            for f in OpenCVFrameSource(uri=str(video_path), realtime_sync=True).frames():
+                sync_indices.append(f.frame_index)
+                time.sleep(0.09)  # ~11 FPS < 30 FPS -> deve pular quadros intermediários
+            self.assertEqual(sync_indices[0], 0)
+            self.assertLess(len(sync_indices), 12)
+            self.assertTrue(any(b - a > 1 for a, b in zip(sync_indices, sync_indices[1:])))
+
+    def test_opencv_source_realtime_sync_paces_when_ahead_and_advances_captured_at(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = Path(tmp) / "pace_24fps.mp4"
+            writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), 24.0, (64, 48))
+            self.assertTrue(writer.isOpened())
+            for _ in range(12):
+                writer.write(np.zeros((48, 64, 3), dtype=np.uint8))
+            writer.release()
+
+            t0 = time.monotonic()
+            frames = list(OpenCVFrameSource(uri=str(video_path), realtime_sync=True).frames())
+            elapsed = time.monotonic() - t0
+
+            self.assertEqual([f.frame_index for f in frames], list(range(12)))
+            self.assertGreaterEqual(elapsed, 10.0 / 24.0)
+
+            first_cap = datetime.fromisoformat(frames[0].captured_at.replace("Z", "+00:00"))
+            last_cap = datetime.fromisoformat(frames[-1].captured_at.replace("Z", "+00:00"))
+            cap_span_s = (last_cap - first_cap).total_seconds()
+            self.assertGreaterEqual(cap_span_s, 10.0 / 24.0)
 
 
 @unittest.skipUnless(HAS_JSONSCHEMA, "requer jsonschema instalado para validar envelope EV-SINAL")

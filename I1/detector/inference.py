@@ -46,20 +46,39 @@ class _Letterboxed:
 
 
 def _letterbox_bgr(image_bgr: np.ndarray, size: int = 640) -> _Letterboxed:
-    """Pré-processamento letterbox BGR -> Tensor float32 [1, 3, size, size] exigido pelo Contrato P2 1.1."""
+    """Pré-processamento letterbox BGR -> Tensor float32 [1, 3, size, size] em C++/NEON (Contrato P2 1.1)."""
     height, width = image_bgr.shape[:2]
     if height <= 0 or width <= 0 or size <= 0:
         raise P2ExecutionError("INVALID_INPUT_SHAPE", f"Dimensões inválidas: {image_bgr.shape}, size={size}")
     scale = min(size / height, size / width)
     new_width, new_height = round(width * scale), round(height * scale)
-    resized = cv2.resize(image_bgr, (new_width, new_height), interpolation=cv2.INTER_LINEAR)
+    resized = (
+        image_bgr
+        if (new_width == width and new_height == height)
+        else cv2.resize(image_bgr, (new_width, new_height), interpolation=cv2.INTER_LINEAR)
+    )
+    if resized.dtype != np.uint8:
+        resized = resized.astype(np.uint8, copy=False)
+
     pad_x, pad_y = (size - new_width) / 2.0, (size - new_height) / 2.0
     top, left = round(pad_y - 0.1), round(pad_x - 0.1)
-    canvas = np.full((size, size, 3), PAD_VALUE, dtype=np.uint8)
-    canvas[top : top + new_height, left : left + new_width] = resized.astype(np.uint8)
-    rgb = canvas[:, :, ::-1]
-    chw = rgb.transpose(2, 0, 1)[np.newaxis]
-    tensor = np.ascontiguousarray(chw, dtype=np.float32) / np.float32(PIXEL_SCALE)
+    bottom, right = size - new_height - top, size - new_width - left
+
+    canvas = (
+        resized
+        if (top == 0 and bottom == 0 and left == 0 and right == 0)
+        else cv2.copyMakeBorder(
+            resized,
+            top,
+            bottom,
+            left,
+            right,
+            cv2.BORDER_CONSTANT,
+            value=(PAD_VALUE, PAD_VALUE, PAD_VALUE),
+        )
+    )
+    # blobFromImage faz BGR->RGB, HWC->CHW e /255 em C++ (libera o GIL e evita cópias NumPy)
+    tensor = cv2.dnn.blobFromImage(canvas, scalefactor=1.0 / PIXEL_SCALE, swapRB=True, crop=False)
     return _Letterboxed(tensor=tensor, scale=scale, pad_x=pad_x, pad_y=pad_y)
 
 
@@ -91,20 +110,31 @@ def _decode_yolo_raw_output(
     if not np.isfinite(output).all():
         raise P2ExecutionError("RUNTIME_ERROR", "Saída P2 contém NaN ou infinito.")
 
-    predictions = output[0].T  # [N, 4 + num_classes]
-    class_scores = predictions[:, BOX_ROWS:]
-    if np.any(class_scores < 0.0) or np.any(class_scores > 1.0):
-        raise P2ExecutionError("RUNTIME_ERROR", "Escores de classe P2 devem estar no intervalo [0, 1].")
-    classes = class_scores.argmax(axis=1).astype(np.int64)
-    scores = class_scores.max(axis=1).astype(np.float32)
+    output_2d = output[0]
+    class_scores = output_2d[BOX_ROWS:, :]  # Visão contígua [num_classes, N]
 
-    keep = scores >= min_score
-    if not np.any(keep):
-        return []
+    if class_scores.shape[0] == 1:
+        scores_all = class_scores[0]
+        if float(scores_all.min()) < 0.0 or float(scores_all.max()) > 1.0:
+            raise P2ExecutionError("RUNTIME_ERROR", "Escores de classe P2 devem estar no intervalo [0, 1].")
+        keep = scores_all >= min_score
+        if not np.any(keep):
+            return []
+        scores = np.asarray(scores_all[keep], dtype=np.float32)
+        classes = np.zeros(len(scores), dtype=np.int64)
+    else:
+        if float(class_scores.min()) < 0.0:
+            raise P2ExecutionError("RUNTIME_ERROR", "Escores de classe P2 devem estar no intervalo [0, 1].")
+        scores_all = class_scores.max(axis=0)
+        if float(scores_all.max()) > 1.0:
+            raise P2ExecutionError("RUNTIME_ERROR", "Escores de classe P2 devem estar no intervalo [0, 1].")
+        keep = scores_all >= min_score
+        if not np.any(keep):
+            return []
+        scores = np.asarray(scores_all[keep], dtype=np.float32)
+        classes = class_scores[:, keep].argmax(axis=0).astype(np.int64)
 
-    centers = predictions[keep, :BOX_ROWS]
-    scores = scores[keep]
-    classes = classes[keep]
+    centers = output_2d[:BOX_ROWS, keep].T  # [K, 4] apenas para as K caixas mantidas
 
     half = centers[:, 2:4] / np.float32(2.0)
     boxes = np.concatenate([centers[:, :2] - half, centers[:, :2] + half], axis=1)
@@ -195,14 +225,19 @@ class NativeP2Backend:
         except Exception as err:
             raise self._translate_p2_error(err) from err
 
-    def infer(self, handle: Any, input_tensor: np.ndarray) -> tuple[list[RawDetection], P2InferenceMetrics]:
+    def prepare_input(self, input_tensor: np.ndarray) -> _Letterboxed:
+        """Executa validação de shape e letterbox (pode rodar em paralelo na thread de prefetch)."""
         if input_tensor is None or input_tensor.ndim != 3 or input_tensor.shape[2] != 3:
             raise P2ExecutionError(
                 "INVALID_INPUT_SHAPE",
-                f"Esperado tensor BGR 3 canais (H, W, 3), recebido: { getattr(input_tensor, 'shape', None) }",
+                f"Esperado tensor BGR 3 canais (H, W, 3), recebido: {getattr(input_tensor, 'shape', None)}",
             )
-        h, w = input_tensor.shape[:2]
-        boxed = _letterbox_bgr(input_tensor, size=self._imgsz)
+        return _letterbox_bgr(input_tensor, size=self._imgsz)
+
+    def infer_prepared(
+        self, handle: Any, boxed: _Letterboxed, image_size: tuple[int, int]
+    ) -> tuple[list[RawDetection], P2InferenceMetrics]:
+        h, w = image_size
         try:
             outputs, stats = self._p2.infer(handle, {self._input_name: boxed.tensor})
             raw_out = np.asarray(outputs[self._output_name], dtype=np.float32)
@@ -240,6 +275,11 @@ class NativeP2Backend:
         if metrics.latency_ms < 0.0 or metrics.gpu_memory_mb < 0.0:
             raise P2ExecutionError("RUNTIME_ERROR", "Métricas P2 não podem ser negativas.")
         return dets, metrics
+
+    def infer(self, handle: Any, input_tensor: np.ndarray) -> tuple[list[RawDetection], P2InferenceMetrics]:
+        boxed = self.prepare_input(input_tensor)
+        h, w = input_tensor.shape[:2]
+        return self.infer_prepared(handle, boxed, (h, w))
 
     def info(self, handle: Any) -> P2EngineInfo:
         raw = self._p2.info(handle)
@@ -456,11 +496,24 @@ class P2InferenceClient:
         self.engine_info = info
         return info
 
-    def run_inference(self, bgr_image: np.ndarray) -> tuple[list[RawDetection], P2InferenceMetrics]:
+    def prepare_input(self, bgr_image: np.ndarray) -> Any:
+        """Pré-computa entrada (ex: letterbox) quando o backend suporta preparo separado da GPU."""
+        prepare_fn = getattr(self.backend, "prepare_input", None)
+        if prepare_fn is None:
+            return None
+        return prepare_fn(bgr_image)
+
+    def run_inference(
+        self, bgr_image: np.ndarray, prepared_input: Any = None
+    ) -> tuple[list[RawDetection], P2InferenceMetrics]:
         if self.handle is None:
             raise P2ExecutionError("RUNTIME_ERROR", "Engine não carregado antes de run_inference().")
         try:
-            detections, metrics = self.backend.infer(self.handle, bgr_image)
+            if prepared_input is not None and hasattr(self.backend, "infer_prepared"):
+                h, w = bgr_image.shape[:2]
+                detections, metrics = self.backend.infer_prepared(self.handle, prepared_input, (h, w))  # type: ignore[attr-defined]
+            else:
+                detections, metrics = self.backend.infer(self.handle, bgr_image)
             if isinstance(metrics, dict):
                 metrics = P2InferenceMetrics(
                     latency_ms=float(metrics["latency_ms"]),

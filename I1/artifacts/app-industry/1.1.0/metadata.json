@@ -1,0 +1,24 @@
+{
+    "artifact_id": "app-industry",
+    "artifact_version": "1.1.0",
+    "classes": [
+        "peca"
+    ],
+    "input_shape": [
+        1,
+        3,
+        640,
+        640
+    ],
+    "precision": "FP32",
+    "metrics": {
+        "evaluation_split": "Esteira_Industria.mp4",
+        "frames_with_detection_ge_050": "240/240",
+        "detections_ge_050": 486,
+        "avg_detections_per_frame": 2.02,
+        "note": "Projeção de 2 classes (Regular_Box, Large_Box) para classe única peca via ReduceMax."
+    },
+    "dataset_version": "1.1.0",
+    "onnx_file": "app-industry.onnx",
+    "hash_sha256": "822cfc0d4c2fbb41253dfa1666d3a8259ce018b8dab2e5237c37131a1b622233"
+}

@@ -34,7 +34,8 @@ RUN pip install --no-cache-dir \
 COPY I1/ /app/I1/
 COPY schemas/ /app/schemas/
 
-ENV PYTHONPATH=/usr/lib/python3/dist-packages:/app:/app/I1
+ENV PYTHONPATH=/usr/lib/python3/dist-packages:/app:/app/I1 \
+    PYTHONUNBUFFERED=1
 
 # Por padrão, executa a suíte de validação de contrato de I1
 CMD ["python3", "-m", "unittest", "discover", "-s", "I1/tests", "-p", "test_*.py", "-v"]

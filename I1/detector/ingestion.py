@@ -194,12 +194,14 @@ class OpenCVFrameSource:
         session_id: str = "9c2a1f3e-4d5b-4c6a-9e8f-0a1b2c3d4e5f",
         simulate_pixel_format: PixelFormat = "BGR",
         max_frames: int | None = None,
+        realtime_sync: bool = False,
     ) -> None:
         self.uri = uri
         self.source_id = source_id
         self.session_id = session_id
         self.simulate_pixel_format: PixelFormat = simulate_pixel_format
         self.max_frames = max_frames
+        self.realtime_sync = realtime_sync
 
     def _convert_from_bgr(self, bgr: np.ndarray) -> np.ndarray:
         if self.simulate_pixel_format == "BGR":
@@ -257,11 +259,27 @@ class OpenCVFrameSource:
             raise RuntimeError(f"Não foi possível abrir a fonte de vídeo: {self.uri}")
 
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+        if fps <= 0.0:
+            fps = 30.0
         frame_idx = 0
+        emitted = 0
+        start_monotonic = time.monotonic()
         try:
             while True:
-                if self.max_frames is not None and frame_idx >= self.max_frames:
+                if self.max_frames is not None and emitted >= self.max_frames:
                     break
+                if self.realtime_sync and emitted > 0:
+                    now = time.monotonic()
+                    target_idx = int((now - start_monotonic) * fps)
+                    if frame_idx < target_idx:
+                        while frame_idx < target_idx:
+                            if not cap.grab():
+                                return
+                            frame_idx += 1
+                    else:
+                        wait_s = start_monotonic + (frame_idx / fps) - now
+                        if wait_s > 0.0:
+                            time.sleep(wait_s)
                 ok, bgr = cap.read()
                 if not ok:
                     break
@@ -281,6 +299,7 @@ class OpenCVFrameSource:
                     raw=True,
                 )
                 frame_idx += 1
+                emitted += 1
         finally:
             cap.release()
 

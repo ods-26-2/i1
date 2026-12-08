@@ -14,12 +14,16 @@ from dataclasses import dataclass, field
 import json
 import logging
 from pathlib import Path
+import queue
+import threading
 import time
-from typing import TYPE_CHECKING, Any, Callable, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Protocol
 import uuid
 
+import numpy as np
+
 from .config import AppConfig
-from .contracts import P2ExecutionError, RawDetection, new_message_id
+from .contracts import Frame, P2ExecutionError, RawDetection, new_message_id
 from .inference import (
     MockP2Backend,
     NativeP2Backend,
@@ -27,7 +31,7 @@ from .inference import (
     P2LibraryProtocol,
     UltralyticsP2Adapter,
 )
-from .ingestion import FrameSource, OpenCVFrameSource, P4GStreamerShmSource
+from .ingestion import FrameSource, OpenCVFrameSource, P4GStreamerShmSource, preprocess_frame_to_bgr
 
 if TYPE_CHECKING:
     from .publishing import EventPublisher
@@ -92,7 +96,7 @@ APP_PROFILES: tuple[AppProfile, ...] = (
         squad="VER1",
         app_id="A1",
         artifact_id="app-industry",
-        artifact_version="1.0.0",
+        artifact_version="1.1.0",
         aliases=("ver1", "ver-1", "a1", "app-industry", "industria", "industry"),
         video_candidates=("VER1", "VER-1", "ver1", "ver-1", "A1", "industria", "industry"),
     ),
@@ -154,6 +158,7 @@ class ControlCommand:
     source_id: str | None = None
     session_id: str | None = None
     force: bool = False
+    realtime_sync: bool | None = None
 
 
 def parse_control_command(
@@ -226,6 +231,10 @@ def parse_control_command(
         if parsed_uuid.version != 4:
             raise ValueError(f"session_id deve ser UUID v4: {raw_session_id!r}")
 
+    raw_realtime_sync = payload.get("realtime_sync")
+    if raw_realtime_sync is not None and not isinstance(raw_realtime_sync, bool):
+        raise ValueError("Campo 'realtime_sync' deve ser booleano.")
+
     return ControlCommand(
         action=action,
         profile=profile,
@@ -235,6 +244,7 @@ def parse_control_command(
         source_id=raw_source_id.strip() if isinstance(raw_source_id, str) else None,
         session_id=raw_session_id,
         force=bool(payload.get("force", False)),
+        realtime_sync=raw_realtime_sync,
     )
 
 
@@ -278,6 +288,7 @@ def resolve_squad_video_source(
     max_frames: int | None = None,
     artifacts_root: Path = ARTIFACTS_ROOT,
     allow_fixtures_fallback: bool = False,
+    realtime_sync: bool = False,
 ) -> FrameSource:
     """Seleciona socket SHM do P4, arquivo em /home/sys2/SIS-2/videos ou fallback de fixtures."""
     effective_source_id = source_id or profile.squad
@@ -301,6 +312,7 @@ def resolve_squad_video_source(
             source_id=effective_source_id,
             session_id=effective_session_id,
             max_frames=max_frames,
+            realtime_sync=realtime_sync,
         )
 
     matched = _find_video_in_dir(profile, videos_dir)
@@ -310,6 +322,7 @@ def resolve_squad_video_source(
             source_id=effective_source_id,
             session_id=effective_session_id,
             max_frames=max_frames,
+            realtime_sync=realtime_sync,
         )
 
     if allow_fixtures_fallback:
@@ -329,6 +342,7 @@ def resolve_squad_video_source(
                     source_id=effective_source_id,
                     session_id=effective_session_id,
                     max_frames=max_frames,
+                    realtime_sync=realtime_sync,
                 )
 
     raise FileNotFoundError(
@@ -404,6 +418,142 @@ def build_p2_client(backend_mode: str, imgsz: int) -> P2InferenceClient:
     return P2InferenceClient(p2_backend=backend)
 
 
+_PREFETCH_DONE = object()
+
+
+@dataclass(frozen=True)
+class _PrefetchSourceError:
+    error: Exception
+
+
+@dataclass
+class PrefetchedItem:
+    """Quadro já decodificado e pré-processado em paralelo na thread de CPU."""
+
+    frame: Frame
+    bgr: np.ndarray | None
+    prepared_input: Any
+    decode_ms: float
+    preprocess_ms: float
+    preprocess_error: Exception | None = None
+    prepare_error: Exception | None = None
+
+
+class PrefetchedFrameIterator:
+    """
+    Executa decodificação de vídeo e pré-processamento/letterbox (CPU) em uma thread dedicada
+    enquanto a thread principal executa a inferência na GPU (TensorRT/P2) e publica no Kafka.
+    """
+
+    def __init__(
+        self,
+        source: FrameSource,
+        prepare_fn: Callable[[np.ndarray], Any] | None = None,
+        preprocess_fn: Callable[[Frame], np.ndarray] = preprocess_frame_to_bgr,
+        buffer_size: int = 2,
+    ) -> None:
+        self.source = source
+        self.prepare_fn = prepare_fn
+        self.preprocess_fn = preprocess_fn
+        self.buffer_size = max(1, int(buffer_size))
+        self._queue: queue.Queue[Any] = queue.Queue(maxsize=self.buffer_size)
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _put_until_stopped(self, item: Any, force: bool = False) -> bool:
+        while force or not self._stop_event.is_set():
+            try:
+                self._queue.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                if force:
+                    try:
+                        self._queue.get_nowait()
+                    except queue.Empty:
+                        pass
+                continue
+        return False
+
+    def _worker(self) -> None:
+        frame_iter = iter(self.source.frames())
+        try:
+            while not self._stop_event.is_set():
+                t0 = time.perf_counter()
+                try:
+                    frame = next(frame_iter)
+                except StopIteration:
+                    break
+                decode_ms = (time.perf_counter() - t0) * 1000.0
+                if self._stop_event.is_set():
+                    break
+
+                t1 = time.perf_counter()
+                bgr: np.ndarray | None = None
+                prepared: Any = None
+                preprocess_err: Exception | None = None
+                prepare_err: Exception | None = None
+                try:
+                    bgr = self.preprocess_fn(frame)
+                except Exception as err:
+                    preprocess_err = err
+                else:
+                    if self.prepare_fn is not None:
+                        try:
+                            prepared = self.prepare_fn(bgr)
+                        except Exception as err:
+                            prepare_err = err
+                preprocess_ms = (time.perf_counter() - t1) * 1000.0
+
+                item = PrefetchedItem(
+                    frame=frame,
+                    bgr=bgr,
+                    prepared_input=prepared,
+                    decode_ms=decode_ms,
+                    preprocess_ms=preprocess_ms,
+                    preprocess_error=preprocess_err,
+                    prepare_error=prepare_err,
+                )
+                if not self._put_until_stopped(item):
+                    break
+        except Exception as err:
+            self._put_until_stopped(_PrefetchSourceError(err), force=True)
+        finally:
+            close_fn = getattr(frame_iter, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            self._put_until_stopped(_PREFETCH_DONE, force=True)
+
+    def __enter__(self) -> PrefetchedFrameIterator:
+        self._thread = threading.Thread(target=self._worker, name="i1-prefetch", daemon=True)
+        self._thread.start()
+        return self
+
+    def __iter__(self) -> Iterator[PrefetchedItem]:
+        while True:
+            item = self._queue.get()
+            if item is _PREFETCH_DONE:
+                break
+            if isinstance(item, _PrefetchSourceError):
+                raise item.error
+            yield item
+
+    def close(self) -> None:
+        self._stop_event.set()
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def __exit__(self, _exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
+        self.close()
+
+
 class CommandSource(Protocol):
     """Fonte não bloqueante de comandos de orquestração."""
 
@@ -422,6 +572,16 @@ class QueuedJob:
     source_id: str
     session_id: str
     enqueued_at: float
+    realtime_sync: bool = False
+
+
+@dataclass
+class _JobExecutionStats:
+    frames_published: int = 0
+    avg_decode_ms: float = 0.0
+    avg_preprocess_ms: float = 0.0
+    avg_infer_ms: float = 0.0
+    avg_publish_ms: float = 0.0
 
 
 @dataclass
@@ -433,6 +593,12 @@ class JobRunSummary:
     reason: str
     frames_published: int
     error: str | None = None
+    elapsed_s: float = 0.0
+    effective_fps: float = 0.0
+    avg_decode_ms: float = 0.0
+    avg_preprocess_ms: float = 0.0
+    avg_infer_ms: float = 0.0
+    avg_publish_ms: float = 0.0
 
 
 class FifoInferenceOrchestrator:
@@ -452,6 +618,9 @@ class FifoInferenceOrchestrator:
         default_source: str | None = None,
         artifacts_root: Path = ARTIFACTS_ROOT,
         allow_fixtures_fallback: bool = False,
+        enable_prefetch: bool = True,
+        prefetch_buffer_size: int = 2,
+        default_realtime_sync: bool = False,
         poll_interval_s: float = 0.2,
         clock: Callable[[], float] = time.monotonic,
         client_factory: Callable[[AppConfig, int], P2InferenceClient] | None = None,
@@ -467,6 +636,9 @@ class FifoInferenceOrchestrator:
         self.default_source = default_source
         self.artifacts_root = artifacts_root
         self.allow_fixtures_fallback = allow_fixtures_fallback
+        self.enable_prefetch = enable_prefetch
+        self.prefetch_buffer_size = max(1, int(prefetch_buffer_size))
+        self.default_realtime_sync = default_realtime_sync
         self.poll_interval_s = poll_interval_s
         self.clock = clock
         self._client_factory = client_factory
@@ -495,6 +667,7 @@ class FifoInferenceOrchestrator:
             source_id=cmd.source_id or cmd.profile.squad,
             session_id=cmd.session_id or new_message_id(),
             enqueued_at=self.clock(),
+            realtime_sync=self.default_realtime_sync if cmd.realtime_sync is None else cmd.realtime_sync,
         )
 
     def handle_command(self, cmd: ControlCommand) -> None:
@@ -567,7 +740,7 @@ class FifoInferenceOrchestrator:
             return True
         return False
 
-    def _run_pipeline_job(self, job: QueuedJob) -> int:
+    def _run_pipeline_job(self, job: QueuedJob) -> _JobExecutionStats:
         from .pipeline import DetectorPipeline
 
         cfg, imgsz = build_app_config_for_profile(
@@ -590,6 +763,7 @@ class FifoInferenceOrchestrator:
                 max_frames=job.max_frames,
                 artifacts_root=self.artifacts_root,
                 allow_fixtures_fallback=self.allow_fixtures_fallback,
+                realtime_sync=job.realtime_sync,
             )
         )
         client = (
@@ -601,20 +775,81 @@ class FifoInferenceOrchestrator:
         pipeline.initialize()
 
         published = 0
+        total_decode_ms = 0.0
+        total_pre_ms = 0.0
+        consumed = 0
         try:
-            for frame in source.frames():
-                if self._should_abort_active():
-                    break
-                if pipeline.process_single_frame(frame) is not None:
-                    published += 1
-                if self._should_abort_active():
-                    break
-                if job.max_frames is not None and published >= job.max_frames:
-                    self._stop_active_reason = "max_frames_reached"
-                    break
+            if self.enable_prefetch:
+                with PrefetchedFrameIterator(
+                    source=source,
+                    prepare_fn=client.prepare_input,
+                    buffer_size=self.prefetch_buffer_size,
+                ) as prefetched:
+                    for item in prefetched:
+                        if self._should_abort_active():
+                            break
+                        total_decode_ms += item.decode_ms
+                        total_pre_ms += item.preprocess_ms
+                        consumed += 1
+                        if item.preprocess_error is not None:
+                            result = pipeline.process_single_frame(item.frame)
+                        elif item.prepare_error is not None:
+                            result = pipeline.process_single_frame(item.frame, preprocessed_bgr=item.bgr)
+                        else:
+                            result = pipeline.process_single_frame(
+                                item.frame,
+                                preprocessed_bgr=item.bgr,
+                                prepared_input=item.prepared_input,
+                            )
+                        if result is not None:
+                            published += 1
+                        if self._should_abort_active():
+                            break
+                        if job.max_frames is not None and published >= job.max_frames:
+                            self._stop_active_reason = "max_frames_reached"
+                            break
+            else:
+                frame_iter = iter(source.frames())
+                try:
+                    while True:
+                        if self._should_abort_active():
+                            break
+                        t0 = time.perf_counter()
+                        try:
+                            frame = next(frame_iter)
+                        except StopIteration:
+                            break
+                        total_decode_ms += (time.perf_counter() - t0) * 1000.0
+                        consumed += 1
+                        if self._should_abort_active():
+                            break
+                        if pipeline.process_single_frame(frame) is not None:
+                            published += 1
+                        if self._should_abort_active():
+                            break
+                        if job.max_frames is not None and published >= job.max_frames:
+                            self._stop_active_reason = "max_frames_reached"
+                            break
+                finally:
+                    close_fn = getattr(frame_iter, "close", None)
+                    if callable(close_fn):
+                        close_fn()
         finally:
             pipeline.inference_client.close()
-        return published
+
+        tel_count = pipeline.telemetry_count
+        avg_pre = (
+            (total_pre_ms / consumed)
+            if self.enable_prefetch and consumed
+            else (pipeline.total_preprocess_ms / tel_count if tel_count else 0.0)
+        )
+        return _JobExecutionStats(
+            frames_published=published,
+            avg_decode_ms=(total_decode_ms / consumed) if consumed else 0.0,
+            avg_preprocess_ms=avg_pre,
+            avg_infer_ms=(pipeline.total_infer_latency_ms / tel_count) if tel_count else 0.0,
+            avg_publish_ms=(pipeline.total_publish_ms / tel_count) if tel_count else 0.0,
+        )
 
     def _execute_job(self, job: QueuedJob) -> JobRunSummary:
         self.active_job = job
@@ -622,19 +857,21 @@ class FifoInferenceOrchestrator:
         self._stop_active_reason = None
 
         logger.info(
-            "[I1-ORCH] Carregando '%s' (%s) para equipe '%s' (TTL=%.1fs).",
+            "[I1-ORCH] Carregando '%s' (%s) para equipe '%s' (TTL=%.1fs, prefetch=%s).",
             job.profile.engine_ref,
             job.profile.app_id,
             job.profile.squad,
             job.ttl_seconds,
+            "on" if self.enable_prefetch else "off",
         )
-        frames_published = 0
+        t_start = time.perf_counter()
+        stats = _JobExecutionStats()
         error_msg: str | None = None
         try:
             if self._job_runner is not None:
-                frames_published = self._job_runner(job, self._should_abort_active)
+                stats.frames_published = self._job_runner(job, self._should_abort_active)
             else:
-                frames_published = self._run_pipeline_job(job)
+                stats = self._run_pipeline_job(job)
         except (FileNotFoundError, RuntimeError, P2ExecutionError, ValueError) as err:
             error_msg = str(err)
             self._stop_active_reason = "error"
@@ -652,19 +889,34 @@ class FifoInferenceOrchestrator:
             self.active_job = None
             self._stop_active_reason = None
 
+        elapsed_s = max(0.0, time.perf_counter() - t_start)
+        effective_fps = (stats.frames_published / elapsed_s) if elapsed_s > 0.0 else 0.0
         summary = JobRunSummary(
             squad=job.profile.squad,
             engine_ref=job.profile.engine_ref,
             reason=reason,
-            frames_published=frames_published,
+            frames_published=stats.frames_published,
             error=error_msg,
+            elapsed_s=round(elapsed_s, 3),
+            effective_fps=round(effective_fps, 2),
+            avg_decode_ms=round(stats.avg_decode_ms, 2),
+            avg_preprocess_ms=round(stats.avg_preprocess_ms, 2),
+            avg_infer_ms=round(stats.avg_infer_ms, 2),
+            avg_publish_ms=round(stats.avg_publish_ms, 2),
         )
         self.completed_jobs.append(summary)
         logger.info(
-            "[I1-ORCH] Sessão '%s' encerrada (%s) | quadros publicados: %d | fila restante: %s",
+            "[I1-ORCH] Sessão '%s' encerrada (%s) | quadros publicados: %d | %.2fs (%.1f fps) | "
+            "decode=%.1fms pre=%.1fms infer=%.1fms pub=%.1fms | fila restante: %s",
             summary.squad,
             summary.reason,
             summary.frames_published,
+            summary.elapsed_s,
+            summary.effective_fps,
+            summary.avg_decode_ms,
+            summary.avg_preprocess_ms,
+            summary.avg_infer_ms,
+            summary.avg_publish_ms,
             self.pending_squads() or "vazia",
         )
         return summary
